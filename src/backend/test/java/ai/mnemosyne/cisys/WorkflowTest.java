@@ -130,10 +130,202 @@ class WorkflowTest {
     assertEquals(
         List.of("Start", "Wait for 8180", "Run", "Stop"),
         job.steps().stream().map(Workflow.Step::name).toList());
+    assertNull(job.needs());
     assertTrue(job.steps().get(0).isRun());
     assertEquals("make platform-start", job.steps().get(0).run());
     assertFalse(job.steps().get(1).isRun());
     assertEquals(8180, job.steps().get(1).port());
+  }
+
+  @Test
+  void ordersJobsByNeedsAndPreservesDeclarationOrderForReadyJobs() throws Exception {
+    Workflow w =
+        Workflow.parse(
+            """
+            name: dag
+            container: alpine:3.23
+            jobs:
+              - job: Package
+                needs:
+                  - Unit
+                  - Lint
+                steps:
+                  - name: Read outputs
+                    run: cat /tmp/dag-lint /tmp/dag-unit && echo package
+              - job: Lint
+                steps:
+                  - name: Write lint
+                    run: echo lint > /tmp/dag-lint
+              - job: Unit
+                needs:
+                  - Build
+                steps:
+                  - name: Read build and write unit
+                    run: cat /tmp/dag-build && echo unit > /tmp/dag-unit
+              - job: Build
+                needs: []
+                steps:
+                  - name: Write build
+                    run: echo build > /tmp/dag-build
+            """);
+    assertEquals(
+        List.of("Lint", "Build", "Unit", "Package"),
+        w.orderedJobs().stream().map(Workflow.Job::job).toList());
+    var r = runScript(w.script(Workflow.WAIT_SECONDS));
+    assertEquals(0, r.code(), r.output());
+    int lintAt = r.output().indexOf("==> Job: Lint");
+    int buildAt = r.output().indexOf("==> Job: Build");
+    int unitAt = r.output().indexOf("==> Job: Unit");
+    int packageAt = r.output().indexOf("==> Job: Package");
+    assertTrue(lintAt >= 0 && lintAt < buildAt, r.output());
+    assertTrue(buildAt < unitAt, r.output());
+    assertTrue(unitAt < packageAt, r.output());
+    assertTrue(r.output().contains("package\n"), r.output());
+
+    String containerfile = w.containerfile("0".repeat(64));
+    assertTrue(
+        containerfile.indexOf("==> Job: Lint") < containerfile.indexOf("==> Job: Build"),
+        containerfile);
+    assertTrue(
+        containerfile.indexOf("==> Job: Build") < containerfile.indexOf("==> Job: Unit"),
+        containerfile);
+    assertTrue(
+        containerfile.indexOf("==> Job: Unit") < containerfile.indexOf("==> Job: Package"),
+        containerfile);
+  }
+
+  @Test
+  void rejectsInvalidJobDependenciesAndCycles() {
+    for (String yaml :
+        List.of(
+            """
+            name: dup
+            container: alpine:3.23
+            jobs:
+              - job: Build
+                steps:
+                  - name: One
+                    run: true
+              - job: Build
+                steps:
+                  - name: Two
+                    run: true
+            """,
+            """
+            name: missing
+            container: alpine:3.23
+            jobs:
+              - job: Test
+                needs:
+                  - Build
+                steps:
+                  - name: Run
+                    run: true
+            """,
+            """
+            name: self
+            container: alpine:3.23
+            jobs:
+              - job: Build
+                needs:
+                  - Build
+                steps:
+                  - name: Run
+                    run: true
+            """,
+            """
+            name: dup-need
+            container: alpine:3.23
+            jobs:
+              - job: Build
+                steps:
+                  - name: Compile
+                    run: true
+              - job: Test
+                needs:
+                  - Build
+                  - Build
+                steps:
+                  - name: Run
+                    run: true
+            """,
+            """
+            name: blank-need
+            container: alpine:3.23
+            jobs:
+              - job: Test
+                needs:
+                  - " "
+                steps:
+                  - name: Run
+                    run: true
+            """,
+            """
+            name: scalar-need
+            container: alpine:3.23
+            jobs:
+              - job: Test
+                needs: Build
+                steps:
+                  - name: Run
+                    run: true
+            """)) {
+      assertThrows(Workflow.InvalidWorkflowException.class, () -> Workflow.parse(yaml), yaml);
+    }
+
+    Workflow.InvalidWorkflowException twoCycle =
+        assertThrows(
+            Workflow.InvalidWorkflowException.class,
+            () ->
+                Workflow.parse(
+                    """
+                    name: cycle-2
+                    container: alpine:3.23
+                    jobs:
+                      - job: A
+                        needs: [B]
+                        steps:
+                          - name: s
+                            run: true
+                      - job: B
+                        needs: [A]
+                        steps:
+                          - name: s
+                            run: true
+                    """));
+    assertEquals("Cycle in job dependencies: A -> B -> A", twoCycle.getMessage());
+
+    Workflow.InvalidWorkflowException nestedCycle =
+        assertThrows(
+            Workflow.InvalidWorkflowException.class,
+            () ->
+                Workflow.parse(
+                    """
+                    name: cycle-3
+                    container: alpine:3.23
+                    jobs:
+                      - job: Root
+                        needs: [A]
+                        steps:
+                          - name: s
+                            run: true
+                      - job: A
+                        needs: [B]
+                        steps:
+                          - name: s
+                            run: true
+                      - job: B
+                        needs: [C]
+                        steps:
+                          - name: s
+                            run: true
+                      - job: C
+                        needs: [A]
+                        steps:
+                          - name: s
+                            run: true
+                    """));
+    assertEquals("Cycle in job dependencies: A -> B -> C -> A", nestedCycle.getMessage());
   }
 
   @Test

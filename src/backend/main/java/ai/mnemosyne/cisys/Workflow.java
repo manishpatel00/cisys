@@ -15,9 +15,12 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.PriorityQueue;
 import java.util.Set;
 import tools.jackson.core.JacksonException;
 import tools.jackson.core.StreamReadFeature;
@@ -40,7 +43,13 @@ import tools.jackson.dataformat.yaml.YAMLMapper;
  *     value: test
  *
  * jobs:
+ *   - job: Build
+ *     steps:
+ *       - name: Compile
+ *         run: make
  *   - job: Build and test
+ *     needs:
+ *       - Build
  *     environment:
  *       - name: PROFILE
  *         value: ci
@@ -55,8 +64,8 @@ import tools.jackson.dataformat.yaml.YAMLMapper;
  * </pre>
  *
  * <p>A step either runs a shell command ({@code run}) or waits until a TCP port accepts connections
- * ({@code wait}). A build turns the workflow into a Containerfile, see {@link
- * #containerfile(String)}.
+ * ({@code wait}). Jobs declare dependencies with {@code needs} and run in topological order. A
+ * build turns the workflow into a Containerfile, see {@link #containerfile(String)}.
  */
 // Read by a YAML mapper of its own, so a native build needs the records registered.
 @RegisterForReflection(
@@ -180,8 +189,20 @@ public record Workflow(
    */
   public record Dependency(String name, String value) {}
 
-  /** {@code environment} applies to this job's steps, over the workflow's. */
-  public record Job(String job, List<Variable> environment, List<Step> steps) {}
+  /**
+   * {@code needs} names the jobs in this workflow that must run before this job; {@code
+   * environment} applies to this job's steps, over the workflow's.
+   */
+  public record Job(String job, List<String> needs, List<Variable> environment, List<Step> steps) {
+    /** The constructor the workflow is read with. */
+    @JsonCreator
+    public Job {}
+
+    /** A job without {@code needs}. */
+    public Job(String job, List<Variable> environment, List<Step> steps) {
+      this(job, null, environment, steps);
+    }
+  }
 
   /**
    * Exactly one of {@code run} and {@code wait} is set; {@code wait} is held in {@link #port()}, as
@@ -284,13 +305,10 @@ public record Workflow(
     if (jobs == null || jobs.isEmpty()) {
       throw new InvalidWorkflowException("At least one job is required");
     }
+    Map<String, Integer> jobIndices = jobIndices(jobs);
     for (int j = 0; j < jobs.size(); j++) {
       Job job = jobs.get(j);
       String where = "jobs[" + j + "]";
-      if (job == null) {
-        throw new InvalidWorkflowException(where + " is empty");
-      }
-      requireName(job.job(), where + ".job");
       validateEnvironment(job.environment(), where + ".environment");
       if (job.steps() == null || job.steps().isEmpty()) {
         throw new InvalidWorkflowException(where + " needs at least one step");
@@ -318,6 +336,153 @@ public record Workflow(
         }
       }
     }
+    validateNeeds(jobs, jobIndices);
+    topologicalOrder(jobs, jobIndices);
+  }
+
+  /**
+   * Jobs ordered so every dependency in {@code needs} precedes the jobs that depend on it,
+   * preserving declaration order among ready jobs.
+   */
+  public List<Job> orderedJobs() {
+    if (jobs == null || jobs.isEmpty()) {
+      return List.of();
+    }
+    Map<String, Integer> jobIndices = jobIndices(jobs);
+    validateNeeds(jobs, jobIndices);
+    return topologicalOrder(jobs, jobIndices);
+  }
+
+  private static Map<String, Integer> jobIndices(List<Job> jobs) {
+    Map<String, Integer> jobIndices = new LinkedHashMap<>();
+    for (int j = 0; j < jobs.size(); j++) {
+      Job job = jobs.get(j);
+      String where = "jobs[" + j + "]";
+      if (job == null) {
+        throw new InvalidWorkflowException(where + " is empty");
+      }
+      requireName(job.job(), where + ".job");
+      if (jobIndices.putIfAbsent(job.job(), j) != null) {
+        throw new InvalidWorkflowException(
+            where + ".job '" + job.job() + "' appears more than once");
+      }
+    }
+    return jobIndices;
+  }
+
+  private static void validateNeeds(List<Job> jobs, Map<String, Integer> jobIndices) {
+    for (int j = 0; j < jobs.size(); j++) {
+      Job job = jobs.get(j);
+      if (job.needs() == null) {
+        continue;
+      }
+      String where = "jobs[" + j + "].needs";
+      Set<String> seen = new HashSet<>();
+      for (int k = 0; k < job.needs().size(); k++) {
+        String need = job.needs().get(k);
+        String at = where + "[" + k + "]";
+        requireName(need, at);
+        if (!seen.add(need)) {
+          throw new InvalidWorkflowException(at + " '" + need + "' appears more than once");
+        }
+        if (need.equals(job.job())) {
+          throw new InvalidWorkflowException(at + " cannot depend on itself");
+        }
+        if (!jobIndices.containsKey(need)) {
+          throw new InvalidWorkflowException(at + " references unknown job '" + need + "'");
+        }
+      }
+    }
+  }
+
+  private static List<Job> topologicalOrder(List<Job> jobs, Map<String, Integer> jobIndices) {
+    int count = jobs.size();
+    int[] inDegree = new int[count];
+    List<List<Integer>> dependents = new ArrayList<>(count);
+    for (int i = 0; i < count; i++) {
+      dependents.add(new ArrayList<>());
+    }
+    for (int j = 0; j < count; j++) {
+      List<String> needs = jobs.get(j).needs();
+      if (needs == null) {
+        continue;
+      }
+      for (String need : needs) {
+        int dependency = jobIndices.get(need);
+        dependents.get(dependency).add(j);
+        inDegree[j]++;
+      }
+    }
+    PriorityQueue<Integer> ready = new PriorityQueue<>();
+    for (int i = 0; i < count; i++) {
+      if (inDegree[i] == 0) {
+        ready.add(i);
+      }
+    }
+    List<Job> ordered = new ArrayList<>(count);
+    while (!ready.isEmpty()) {
+      int current = ready.poll();
+      ordered.add(jobs.get(current));
+      for (int dependent : dependents.get(current)) {
+        if (--inDegree[dependent] == 0) {
+          ready.add(dependent);
+        }
+      }
+    }
+    if (ordered.size() != count) {
+      throw new InvalidWorkflowException(
+          "Cycle in job dependencies: " + String.join(" -> ", findCycle(jobs, jobIndices)));
+    }
+    return List.copyOf(ordered);
+  }
+
+  private static List<String> findCycle(List<Job> jobs, Map<String, Integer> jobIndices) {
+    int count = jobs.size();
+    int[] state = new int[count];
+    List<Integer> stack = new ArrayList<>();
+    for (int i = 0; i < count; i++) {
+      if (state[i] == 0) {
+        List<String> cycle = dfsCycle(i, jobs, jobIndices, state, stack);
+        if (cycle != null) {
+          return cycle;
+        }
+      }
+    }
+    throw new IllegalStateException("Expected cycle in job dependencies");
+  }
+
+  private static List<String> dfsCycle(
+      int current,
+      List<Job> jobs,
+      Map<String, Integer> jobIndices,
+      int[] state,
+      List<Integer> stack) {
+    state[current] = 1;
+    stack.add(current);
+    List<String> needs = jobs.get(current).needs();
+    if (needs != null) {
+      for (String need : needs) {
+        int next = jobIndices.get(need);
+        if (state[next] == 1) {
+          int start = stack.indexOf(next);
+          List<String> cycle = new ArrayList<>(stack.size() - start + 1);
+          for (int i = start; i < stack.size(); i++) {
+            cycle.add(jobs.get(stack.get(i)).job());
+          }
+          cycle.add(need);
+          return cycle;
+        }
+        if (state[next] == 0) {
+          List<String> cycle = dfsCycle(next, jobs, jobIndices, state, stack);
+          if (cycle != null) {
+            return cycle;
+          }
+        }
+      }
+    }
+    stack.remove(stack.size() - 1);
+    state[current] = 2;
+    return null;
   }
 
   /**
@@ -1043,11 +1208,11 @@ public record Workflow(
     return runs(waitSeconds, false);
   }
 
-  /** As above; with {@code collect}, a failing step runs the collect script before it exits. */
+  /** The scripts of the Containerfile's step {@code RUN}s, in dependency order. */
   List<String> runs(int waitSeconds, boolean collect) {
     String onFailure = collect ? COLLECT_CALL + "; " : "";
     List<String> runs = new java.util.ArrayList<>();
-    for (Job job : jobs) {
+    for (Job job : orderedJobs()) {
       String header = "echo " + quote("==> Job: " + job.job()) + "\n";
       // Each RUN of the job sets the job's variables again, as a RUN starts a new shell.
       String jobEnvironment = exports(job.environment());

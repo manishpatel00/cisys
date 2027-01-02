@@ -47,8 +47,9 @@ The file must be a regular file, not a symbolic link and not under a linked dire
 | `container` | yes | The container image the build starts from, for example `alpine:3.23`. |
 | `environment` | no | Environment variables for every step, as a list of `name` and `value` (or `secret`, see **Secrets**). |
 | `dependencies` | no | Packages to install before the checkout, as a list of `name` and `value`. Top level only. |
-| `jobs` | yes | One or more jobs, run in order. |
-| `jobs[].job` | yes | The job name. |
+| `jobs` | yes | One or more jobs. |
+| `jobs[].job` | yes | The job name, unique in the workflow. |
+| `jobs[].needs` | no | Names of jobs in this workflow that must finish before this job starts. |
 | `jobs[].environment` | no | Environment variables for this job's steps. |
 | `jobs[].steps` | yes | One or more steps, run in order. |
 | `steps[].name` | yes | The step name. |
@@ -60,7 +61,34 @@ The file must be a regular file, not a symbolic link and not under a linked dire
 
 Each step has exactly one of `run` and `wait`.
 
-The workflow is checked before anything runs. Unknown or duplicate keys, missing keys, wrong types and values out of range fail the build. The log names the problem and, where it can, the line. Names are at most 200 characters and the file at most 64 KiB.
+### Job dependencies (`needs`)
+
+A job can declare dependencies on other jobs in the same workflow with `needs`:
+
+```yaml
+jobs:
+  - job: Package
+    needs:
+      - Unit tests
+      - Lint
+    steps:
+      - name: Build bundle
+        run: make package
+  - job: Lint
+    steps:
+      - name: Check style
+        run: make checkstyle
+  - job: Unit tests
+    steps:
+      - name: Run tests
+        run: make test
+```
+
+* Every job in the workflow must have a unique `job` name.
+* Each entry in `needs` must name another job defined in `jobs`, with no duplicates, no self-dependencies and no dependency cycles.
+* Jobs run sequentially in dependency order (topological order): every job listed in `needs` runs before the job that depends on it, and ready jobs without remaining dependencies keep their order in the file.
+
+The workflow is checked before anything runs. Unknown or duplicate keys, missing keys, wrong types, invalid `needs` references, dependency cycles and values out of range fail the build. The log names the problem and, where it can, the line. Names are at most 200 characters and the file at most 64 KiB.
 
 ### Environment
 
@@ -227,7 +255,7 @@ A build turns the workflow into a Containerfile and builds an image from it with
    The build log then shows the generated Dockerfile, as it was written, under `==> Dockerfile:` and the command that builds it under `==> Command:`, so a failing step can be read against exactly what ran. With Podman every `RUN` is a quoted heredoc (`RUN <<'CISYS'` … `CISYS`), so the file reads as the shell it runs: the tool installation, the dependencies (passed as `set -- 'name' 'package' …`), the environment file and each step. Nothing in it is expanded by the builder. If a line of a step equals the delimiter, that `RUN` uses `CISYS_1` instead. Docker's legacy builder has no heredocs, so with Docker each `RUN` is in the JSON exec form, and the preparation image's `Dockerfile.prepare` is shown first. Neither contains a secret: the backend clones the branch itself.
 3. **Tools and dependencies.** `git`, `make`, `podman` and `podman-compose` are installed as root if the image lacks them, then the workflow's `dependencies`. This step has network access.
 4. **Checkout.** The checkout from step 1 is copied into `/workspace`, owned by the unprivileged user `65534:65534`, so the image builds exactly the recorded commit, within the checkout limits. A build started by hand is **on the branch being tested**; automatic, scheduled and pull request builds check out the exact commit, with a detached `HEAD`. The checkout keeps its `.git` directory but is shallow, one commit deep, so `git status`, `git log -1` and `git rev-parse HEAD` work and older history is not there. `HOME` is `/tmp`.
-5. **Steps.** The jobs and steps run in order as `65534:65534`, in `/workspace`, **without network** (except through the egress proxy, see **Network for steps**), with the workflow's, the job's and the step's `environment` variables set. The log marks every job and step with `==> Job:` and `==> Step:` lines.
+5. **Steps.** The jobs run sequentially in dependency order (and each job's steps run in order) as `65534:65534`, in `/workspace`, **without network** (except through the egress proxy, see **Network for steps**), with the workflow's, the job's and the step's `environment` variables set. The log marks every job and step with `==> Job:` and `==> Step:` lines.
 6. **Result.** The first failing step stops the build. The log shows `==> Step failed:` with the step name and exit code, and the build records that exit code and the status `FAILED`. When every step succeeds, the build is `PASSED`.
 7. **Cleanup.** The last step removes the files the steps wrote under `/workspace`, `/tmp` and `/var/tmp` (`==> Removing the files the steps wrote`), and the images are removed when the build ends. The log, the workflow text, the commit ID and the base image digest are kept.
 
@@ -311,7 +339,7 @@ The build page shows the workflow file the build read, under **Workflow**, and t
 ## Limits
 
 * One workflow file per branch, at a fixed path. Builds start from the web UI, from new commits and pull requests (**Settings** → **Builds**), and from a project's schedules; the settings and schedules, not the workflow file, decide when builds run and which branches are watched.
-* All jobs run one after another in a single image build. Jobs do not run in parallel and have no separate images.
+* All jobs run one after another in dependency order in a single image build. Jobs do not run in parallel and have no separate images.
 * Steps reach the network only through the HTTPS proxy, for the hosts an admin allowed, and there are no per-step timeouts or per-step caches. A project can keep one cache directory between builds, at `$HOME/.cisys/<project>`; it is saved only when every step passed, and never by a pull request build. See **Cache** in the **Projects** chapter.
 * Build containers have memory, CPU and process limits, and checkouts have size and file limits; see **Builds**.
 * `dependencies` names one package per entry for the container's distribution; there is no per-distribution choice of package names in a single workflow.
