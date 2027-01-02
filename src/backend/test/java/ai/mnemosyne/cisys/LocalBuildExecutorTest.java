@@ -996,4 +996,146 @@ class LocalBuildExecutorTest {
     assertNull(outcome.exitCode());
     assertEquals(List.of("0:SKIPPED:null", "1:SKIPPED:null"), lifecycle);
   }
+
+  @Test
+  void dependentJobsReceiveSharedWorkspaceAndArtifactsAndAllArtifactsAreCollected()
+      throws Exception {
+    String workflow =
+        """
+        name: share-artifacts
+        container: alpine:3.23
+        jobs:
+          - job: Build
+            workspace: share
+            artifacts:
+              - name: Jars
+                path: target/*.jar
+            steps:
+              - name: Build
+                run: echo build
+          - job: Independent
+            steps:
+              - name: Solo
+                run: echo solo
+          - job: Package
+            needs: [Build]
+            artifacts:
+              - name: Reports
+                path: target/reports/summary.txt
+            steps:
+              - name: Pack
+                run: echo pack
+        """;
+    // Create pre-built tar archives on the host that fake-runtime copies into the mounted
+    // /run/cisys-artifacts and /run/cisys-workspace directories when each job runs.
+    Path stagedJar = temp.resolve("build-artifacts.tar");
+    Files.write(
+        stagedJar,
+        new ArtifactArchiveTest.Tar()
+            .file("./target/app.jar", "jar-bytes")
+            .entry("./target/evil-link.jar", '2', new byte[0])
+            .bytes());
+    Path stagedWs = temp.resolve("build-workspace.tar");
+    Files.write(
+        stagedWs,
+        new ArtifactArchiveTest.Tar()
+            .file("./dist/helper.txt", "ws-bytes")
+            .file("../escape.txt", "blocked")
+            .bytes());
+    Path stagedPkg = temp.resolve("pkg-artifacts.tar");
+    Files.write(
+        stagedPkg,
+        new ArtifactArchiveTest.Tar().file("./target/reports/summary.txt", "report-bytes").bytes());
+
+    Path fakeRuntime =
+        scriptWithPrepare(
+            "exit 0",
+            """
+            file=""
+            art=""
+            ws=""
+            ctx=""
+            prev=""
+            for arg in "$@"; do
+              case "$prev" in
+                -f) file="$arg";;
+              esac
+              case "$arg" in
+                --volume=*:/run/cisys-artifacts:*) art="$(echo "${arg#--volume=}" | cut -d: -f1)";;
+                --volume=*:/run/cisys-workspace:*) ws="$(echo "${arg#--volume=}" | cut -d: -f1)";;
+              esac
+              ctx="$arg"
+              prev="$arg"
+            done
+            case "$file" in
+              *Dockerfile.job-0)
+                cp "%s" "$art/artifacts.tar"
+                cp "%s" "$ws/workspace.tar"
+                ;;
+              *Dockerfile.job-1)
+                test ! -e "$ctx/inputs-1" || exit 91
+                ;;
+              *Dockerfile.job-2)
+                test -f "$ctx/inputs-2/target/app.jar" || exit 92
+                test -f "$ctx/inputs-2/dist/helper.txt" || exit 93
+                test ! -e "$ctx/inputs-2/target/evil-link.jar" || exit 94
+                test ! -e "$ctx/escape.txt" || exit 95
+                cp "%s" "$art/artifacts.tar"
+                ;;
+            esac
+            exit 0
+            """
+                .formatted(stagedJar, stagedWs, stagedPkg));
+
+    Events events = new Events();
+    Log buildLog = new Log(events);
+    java.util.Map<String, String> collectedFiles = new java.util.TreeMap<>();
+    BuildRuntime runtime =
+        new BuildRuntime(
+            fakeRuntime.toString(),
+            (args, timeout, limit) -> new BuildRuntime.Result(0, false, ""),
+            true);
+    BuildExecution ctx =
+        new BuildExecution(
+            policy(10, 1_000_000),
+            id -> buildLog,
+            new Progress(),
+            new Cancellation(CancelWhen.NEVER, events),
+            new Workspace(workflow),
+            null,
+            null,
+            (w, c, l) -> {},
+            (wf, artifactDir, log) -> {
+              events.add("artifacts");
+              Path archive = artifactDir.resolve(Workflow.ARTIFACT_ARCHIVE);
+              assertTrue(
+                  Files.isRegularFile(archive),
+                  () -> "combined artifacts.tar must exist:\n" + buildLog.text());
+              try (var in = Files.newInputStream(archive)) {
+                ArtifactArchive.read(
+                    in,
+                    1_000_000,
+                    100,
+                    path -> true,
+                    (path, size, data) ->
+                        collectedFiles.put(
+                            path, new String(data.readAllBytes(), StandardCharsets.UTF_8)),
+                    log);
+              } catch (Exception e) {
+                throw new RuntimeException(e);
+              }
+            },
+            (d, a, l) -> null,
+            () -> true,
+            BuildExecution.PhaseObserver.NOOP);
+
+    BuildOutcome outcome = new LocalBuildExecutor(runtime).execute(job(() -> null, false), ctx);
+    assertEquals(BuildOutcome.Status.PASSED, outcome.status(), buildLog.text());
+    assertEquals(
+        java.util.Map.of(
+            "target/app.jar", "jar-bytes",
+            "target/reports/summary.txt", "report-bytes"),
+        collectedFiles);
+    assertTrue(events.all().contains("artifacts"));
+  }
 }

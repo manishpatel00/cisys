@@ -95,6 +95,9 @@ public class BuildRunner {
       if (workflow.hasArtifacts()) {
         throw new Workflow.InvalidWorkflowException("Artifacts are not supported with docker");
       }
+      if (workflow.hasSharedWorkspaces()) {
+        throw new Workflow.InvalidWorkflowException("Workspaces are not supported with docker");
+      }
       if (!workflow.secrets().isEmpty()) {
         throw new Workflow.InvalidWorkflowException("Secrets are not supported with docker");
       }
@@ -193,7 +196,7 @@ public class BuildRunner {
               Files.newInputStream(archive, java.nio.file.LinkOption.NOFOLLOW_LINKS))) {
         r =
             artifacts.store(
-                id, workflow.artifacts(), in, limits[0] * 1024L * 1024L, limits[1], log);
+                id, workflow.allArtifacts(), in, limits[0] * 1024L * 1024L, limits[1], log);
       }
       log.accept(
           "==> Artifacts: "

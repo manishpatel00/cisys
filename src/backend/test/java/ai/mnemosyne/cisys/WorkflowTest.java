@@ -414,6 +414,105 @@ class WorkflowTest {
   }
 
   @Test
+  void supportsPerJobArtifactsAndSharedWorkspaceInputs() {
+    Workflow w =
+        Workflow.parse(
+            """
+            name: workspaces
+            container: alpine:3.23
+            jobs:
+              - job: Build
+                workspace: share
+                artifacts:
+                  - name: Jar
+                    path: target/*.jar
+                steps:
+                  - name: Compile
+                    run: make
+              - job: Test
+                needs: [Build]
+                workspace: isolated
+                artifacts:
+                  - name: Reports
+                    path: target/reports
+                steps:
+                  - name: Test
+                    run: make test
+            """);
+    assertTrue(w.hasArtifacts());
+    assertTrue(w.hasSharedWorkspaces());
+    assertEquals(2, w.allArtifacts().size());
+
+    String prepare = w.sharedPrepareContainerfile("0".repeat(64), false, true, null);
+    assertTrue(prepare.contains("tar;"), prepare);
+    assertTrue(prepare.contains("/etc/cisys-collect-job-0"), prepare);
+    assertTrue(prepare.contains("/etc/cisys-collect-job-1"), prepare);
+    assertTrue(prepare.contains("/etc/cisys-workspace-save"), prepare);
+    assertTrue(prepare.contains("touch /tmp/.cisys-workspace-mark"), prepare);
+
+    String buildJob =
+        w.jobContainerfile(
+            "cisys-build-1-prepare",
+            0,
+            w.orderedJobs().get(0),
+            false,
+            Workflow.WAIT_SECONDS,
+            true,
+            null,
+            java.util.Set.of(),
+            false,
+            null);
+    assertTrue(buildJob.contains("sh /etc/cisys-collect-job-0"), buildJob);
+    assertTrue(buildJob.contains("sh /etc/cisys-workspace-save"), buildJob);
+    assertFalse(buildJob.contains("COPY --chown=65534:65534 inputs-"), buildJob);
+
+    String testJob =
+        w.jobContainerfile(
+            "cisys-build-1-prepare",
+            1,
+            w.orderedJobs().get(1),
+            false,
+            Workflow.WAIT_SECONDS,
+            true,
+            null,
+            java.util.Set.of(),
+            false,
+            "inputs-1");
+    assertTrue(testJob.contains("COPY --chown=65534:65534 inputs-1 /workspace"), testJob);
+    assertTrue(testJob.contains("sh /etc/cisys-collect-job-1"), testJob);
+    assertFalse(testJob.contains("sh /etc/cisys-workspace-save"), testJob);
+
+    assertThrows(
+        Workflow.InvalidWorkflowException.class,
+        () ->
+            Workflow.parse(
+                """
+                name: bad-ws
+                container: alpine:3.23
+                jobs:
+                  - job: Build
+                    workspace: shared
+                    steps:
+                      - name: Run
+                        run: true
+                """));
+    assertThrows(
+        Workflow.InvalidWorkflowException.class,
+        () ->
+            Workflow.parse(
+                """
+                name: empty-art
+                container: alpine:3.23
+                jobs:
+                  - job: Build
+                    artifacts: []
+                    steps:
+                      - name: Run
+                        run: true
+                """));
+  }
+
+  @Test
   void parsesRepositoryWorkflow() throws Exception {
     assertNotNull(Workflow.load(Path.of(".")));
   }
@@ -1039,7 +1138,8 @@ class WorkflowTest {
         () ->
             Workflow.parse(
                 VALID.replace(
-                    "    steps:", "    artifacts:\n      - name: A\n        path: a\n    steps:")));
+                    "    steps:",
+                    "    artifacts:\n      - name: A\n        path: a\n        when: always\n    steps:")));
   }
 
   @Test

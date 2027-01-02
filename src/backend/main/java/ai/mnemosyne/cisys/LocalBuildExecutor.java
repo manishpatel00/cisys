@@ -8,17 +8,27 @@
 
 package ai.mnemosyne.cisys;
 
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
+import org.apache.commons.compress.archivers.tar.TarArchiveEntry;
+import org.apache.commons.compress.archivers.tar.TarArchiveOutputStream;
 
 /**
  * Runs one local build attempt in a container. The server supplies everything that touches the
@@ -106,6 +116,9 @@ final class LocalBuildExecutor {
       if (workflow.hasArtifacts() && !runtime.podman()) {
         throw new IllegalArgumentException("Artifacts are not supported with docker");
       }
+      if (workflow.hasSharedWorkspaces() && !runtime.podman()) {
+        throw new IllegalArgumentException("Workspaces are not supported with docker");
+      }
       Map<String, String> secretValues = Map.of();
       if (!workflow.secrets().isEmpty()) {
         if (!runtime.podman()) {
@@ -174,6 +187,16 @@ final class LocalBuildExecutor {
       boolean anyTimedOut = false;
       Path artifactDir = null;
       String lastJobTag = null;
+      boolean multiJob = plannedCount > 1;
+      boolean hasSharedWorkspaces = workflow.hasSharedWorkspaces();
+      Map<String, Integer> jobIndexByName = new HashMap<>();
+      for (int i = 0; i < plannedCount; i++) {
+        jobIndexByName.put(orderedJobs.get(i).job(), i);
+      }
+      Path outputsRoot = null;
+      Path combinedArtifactsRoot = null;
+      Set<String> combinedArtifactPaths = new LinkedHashSet<>();
+
       try (PhaseTimer phase = phase(ctx, BuildExecution.Phase.IMAGE_BUILD)) {
         proxy = ctx.network().start(dir, allowlist, log::line);
         if (podman) {
@@ -185,6 +208,12 @@ final class LocalBuildExecutor {
           }
           if (workflow.hasArtifacts()) {
             artifactDir = artifactDirectory(dir);
+            if (multiJob) {
+              combinedArtifactsRoot = Files.createDirectory(dir.resolve("combined-artifacts"));
+            }
+          }
+          if (multiJob && (workflow.hasArtifacts() || hasSharedWorkspaces)) {
+            outputsRoot = Files.createDirectory(dir.resolve("job-outputs"));
           }
         }
         Path prepareFile =
@@ -258,17 +287,29 @@ final class LocalBuildExecutor {
                     : (wfJob.timeout() != null
                         ? Math.min(remainingBuild, wfJob.timeout() * 60)
                         : remainingBuild);
+            String inputsDirName = null;
+            Path inputsDir = null;
+            if (outputsRoot != null && wfJob.needs() != null && !wfJob.needs().isEmpty()) {
+              Path candidate = context.resolve("inputs-" + j);
+              if (stageDependentInputs(
+                  wfJob.needs(), jobIndexByName, outputsRoot, candidate, policy)) {
+                inputsDirName = "inputs-" + j;
+                inputsDir = candidate;
+              }
+            }
             boolean isLast = j == plannedCount - 1;
             String jobContainerfile =
                 workflow.jobContainerfile(
                     prepare,
+                    j,
                     wfJob,
                     !allowlist.isEmpty(),
                     Workflow.WAIT_SECONDS,
                     podman,
                     cache,
                     secretValues.keySet(),
-                    isLast && cache != null);
+                    isLast && cache != null,
+                    inputsDirName);
             String jobTitle = plannedCount == 1 ? "Dockerfile" : "Dockerfile.job-" + j;
             shownDockerfiles.append("\n# ").append(jobTitle).append('\n').append(jobContainerfile);
             ctx.progress().dockerfile(shownDockerfiles.toString());
@@ -279,12 +320,20 @@ final class LocalBuildExecutor {
             List<String> build =
                 runtime.buildCommand(file, jobTag, limits(policy), id, job.builderId());
             Map<String, String> secretEnvironment = new HashMap<>();
+            List<Workflow.Artifact> jobArtifacts = workflow.effectiveArtifacts(wfJob);
+            Path jobArtifactDir = null;
+            Path jobWorkspaceDir = null;
             if (podman) {
               if (slice != null) {
                 build.add("--cgroup-parent=" + slice);
               }
-              if (artifactDir != null) {
-                build.add("--volume=" + artifactDir + ":" + Workflow.ARTIFACT_DIR + ":rw,Z");
+              if (artifactDir != null && !jobArtifacts.isEmpty()) {
+                jobArtifactDir = multiJob ? writableDirectory(dir, "artifacts-" + j) : artifactDir;
+                build.add("--volume=" + jobArtifactDir + ":" + Workflow.ARTIFACT_DIR + ":rw,Z");
+              }
+              if (wfJob.sharesWorkspace()) {
+                jobWorkspaceDir = writableDirectory(dir, "workspace-" + j);
+                build.add("--volume=" + jobWorkspaceDir + ":" + Workflow.WORKSPACE_DIR + ":rw,Z");
               }
               if (proxy != null) {
                 build.add("--volume=" + proxy.directory() + ":" + Workflow.PROXY_DIR + ":ro,Z");
@@ -359,10 +408,29 @@ final class LocalBuildExecutor {
               exit = null;
               break;
             }
+            int code = jobResult.code();
+            if (multiJob && jobArtifactDir != null) {
+              collectJobArtifacts(
+                  jobArtifactDir,
+                  jobArtifacts,
+                  combinedArtifactsRoot,
+                  combinedArtifactPaths,
+                  code == 0 && outputsRoot != null ? outputsRoot.resolve(String.valueOf(j)) : null,
+                  policy,
+                  tee::line);
+            }
+            if (code == 0 && outputsRoot != null && wfJob.sharesWorkspace()) {
+              Path jobOut = outputsRoot.resolve(String.valueOf(j));
+              if (inputsDir != null) {
+                copyDirectoryContents(inputsDir, jobOut, policy);
+              }
+              if (jobWorkspaceDir != null) {
+                collectSharedWorkspace(jobWorkspaceDir, jobOut, policy, tee::line);
+              }
+            }
             boolean jobTruncated = closeJobLog(activeJobLog);
             activeJobLog = null;
             activeJobStarted = false;
-            int code = jobResult.code();
             if (code != 0) {
               ctx.jobs()
                   .finished(j, BuildExecution.JobStatus.FAILED, code, jobTruncated, Instant.now());
@@ -382,6 +450,17 @@ final class LocalBuildExecutor {
               status = "PASSED";
             }
           }
+        }
+        if (multiJob
+            && artifactDir != null
+            && combinedArtifactsRoot != null
+            && !combinedArtifactPaths.isEmpty()
+            && !anyTimedOut
+            && !ctx.cancellation().isCancelled()) {
+          writeTarArchive(
+              combinedArtifactsRoot,
+              combinedArtifactPaths,
+              artifactDir.resolve(Workflow.ARTIFACT_ARCHIVE));
         }
         log.endOutput();
         if (outputBytes > policy.logMaxBytes()) {
@@ -706,16 +785,174 @@ final class LocalBuildExecutor {
   }
 
   /** The host directory mounted at {@link Workflow#ARTIFACT_DIR}, writable by the steps' user. */
-  static Path artifactDirectory(Path dir) throws java.io.IOException {
-    Path artifacts = Files.createDirectory(dir.resolve("artifacts"));
+  static Path artifactDirectory(Path dir) throws IOException {
+    return writableDirectory(dir, "artifacts");
+  }
+
+  private static Path writableDirectory(Path dir, String name) throws IOException {
+    Path target = Files.createDirectory(dir.resolve(name));
     try {
       // The build's user is mapped to another host user; the parent directory keeps other host
       // users out.
       Files.setPosixFilePermissions(
-          artifacts, java.nio.file.attribute.PosixFilePermissions.fromString("rwxrwxrwx"));
+          target, java.nio.file.attribute.PosixFilePermissions.fromString("rwxrwxrwx"));
     } catch (UnsupportedOperationException ignored) {
     }
-    return artifacts;
+    return target;
+  }
+
+  private static boolean stageDependentInputs(
+      List<String> needs,
+      Map<String, Integer> jobIndexByName,
+      Path outputsRoot,
+      Path inputsDir,
+      BuildPolicy policy)
+      throws IOException {
+    boolean staged = false;
+    for (String need : needs) {
+      Integer depIndex = jobIndexByName.get(need);
+      if (depIndex == null) {
+        continue;
+      }
+      Path depOut = outputsRoot.resolve(String.valueOf(depIndex));
+      if (Files.isDirectory(depOut)) {
+        copyDirectoryContents(depOut, inputsDir, policy);
+        staged = true;
+      }
+    }
+    return staged;
+  }
+
+  private static void copyDirectoryContents(Path sourceDir, Path targetDir, BuildPolicy policy)
+      throws IOException {
+    long maxBytes = policy.checkoutMib() * 1024L * 1024L;
+    int maxFiles = policy.checkoutFiles();
+    long[] totals = {0L, 0L};
+    if (Files.isDirectory(targetDir)) {
+      try (var existing = Files.walk(targetDir)) {
+        for (Path p : existing.filter(Files::isRegularFile).toList()) {
+          totals[0] += Files.size(p);
+          totals[1]++;
+        }
+      }
+    }
+    try (var stream = Files.walk(sourceDir)) {
+      for (Path p : stream.filter(Files::isRegularFile).toList()) {
+        Path rel = sourceDir.relativize(p);
+        long size = Files.size(p);
+        if (totals[1] + 1 > maxFiles || totals[0] + size > maxBytes) {
+          throw new IllegalArgumentException(
+              "Shared workspace and artifact inputs exceed checkout limits");
+        }
+        totals[0] += size;
+        totals[1]++;
+        Path dest = targetDir.resolve(rel);
+        Files.createDirectories(dest.getParent());
+        Files.copy(p, dest, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+      }
+    }
+  }
+
+  private static void collectJobArtifacts(
+      Path jobArtifactDir,
+      List<Workflow.Artifact> jobArtifacts,
+      Path combinedRoot,
+      Set<String> combinedPaths,
+      Path jobOutputsDir,
+      BuildPolicy policy,
+      java.util.function.Consumer<String> log)
+      throws IOException {
+    Path archive = jobArtifactDir.resolve(Workflow.ARTIFACT_ARCHIVE);
+    if (!Files.isRegularFile(archive, LinkOption.NOFOLLOW_LINKS)) {
+      return;
+    }
+    List<Pattern> patterns =
+        jobArtifacts.stream().map(a -> ArtifactArchive.pattern(a.path())).toList();
+    long maxBytes = policy.checkoutMib() * 1024L * 1024L;
+    int maxFiles = policy.checkoutFiles();
+    try (InputStream in =
+        new BufferedInputStream(Files.newInputStream(archive, LinkOption.NOFOLLOW_LINKS))) {
+      ArtifactArchive.read(
+          in,
+          maxBytes,
+          maxFiles,
+          path -> matchesAny(patterns, path),
+          (path, size, data) -> {
+            byte[] content = data.readAllBytes();
+            if (combinedRoot != null && combinedPaths.add(path)) {
+              Path dest = combinedRoot.resolve(path);
+              Files.createDirectories(dest.getParent());
+              Files.write(dest, content);
+            }
+            if (jobOutputsDir != null) {
+              Path outDest = jobOutputsDir.resolve(path);
+              Files.createDirectories(outDest.getParent());
+              Files.write(outDest, content);
+            }
+          },
+          log);
+    }
+  }
+
+  private static void collectSharedWorkspace(
+      Path jobWorkspaceDir,
+      Path jobOutputsDir,
+      BuildPolicy policy,
+      java.util.function.Consumer<String> log)
+      throws IOException {
+    Path archive = jobWorkspaceDir.resolve(Workflow.WORKSPACE_ARCHIVE);
+    if (!Files.isRegularFile(archive, LinkOption.NOFOLLOW_LINKS)) {
+      return;
+    }
+    long maxBytes = policy.checkoutMib() * 1024L * 1024L;
+    int maxFiles = policy.checkoutFiles();
+    try (InputStream in =
+        new BufferedInputStream(Files.newInputStream(archive, LinkOption.NOFOLLOW_LINKS))) {
+      ArtifactArchive.read(
+          in,
+          maxBytes,
+          maxFiles,
+          path -> true,
+          (path, size, data) -> {
+            Path dest = jobOutputsDir.resolve(path);
+            Files.createDirectories(dest.getParent());
+            try (var out = Files.newOutputStream(dest)) {
+              data.transferTo(out);
+            }
+          },
+          log);
+    }
+  }
+
+  private static boolean matchesAny(List<Pattern> patterns, String path) {
+    for (Pattern pattern : patterns) {
+      if (pattern.matcher(path).matches()) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static void writeTarArchive(Path sourceRoot, Set<String> paths, Path targetArchive)
+      throws IOException {
+    try (TarArchiveOutputStream tar =
+        new TarArchiveOutputStream(
+            new BufferedOutputStream(Files.newOutputStream(targetArchive)))) {
+      tar.setLongFileMode(TarArchiveOutputStream.LONGFILE_POSIX);
+      tar.setBigNumberMode(TarArchiveOutputStream.BIGNUMBER_POSIX);
+      for (String path : paths) {
+        Path file = sourceRoot.resolve(path);
+        if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) {
+          continue;
+        }
+        TarArchiveEntry entry = new TarArchiveEntry("./" + path);
+        entry.setSize(Files.size(file));
+        tar.putArchiveEntry(entry);
+        Files.copy(file, tar);
+        tar.closeArchiveEntry();
+      }
+      tar.finish();
+    }
   }
 
   /**

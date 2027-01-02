@@ -301,4 +301,164 @@ class BuildJobsTest {
     String recoveredLog = QuarkusTransaction.requiringNew().call(() -> logs.readAllJob(ids[1]));
     assertTrue(recoveredLog.contains("Server restarted during build"), recoveredLog);
   }
+
+  @Test
+  @TestSecurity(user = "lead", roles = "lead")
+  @JwtSecurity(claims = @Claim(key = "sub", value = "jobs-lead"))
+  void storesMultiJobArtifactsOnMainNodeAndSharesWorkspaceBetweenDependentJobs() throws Exception {
+    String unique = "jobs-art-" + UUID.randomUUID();
+    long projectId =
+        QuarkusTransaction.requiringNew()
+            .call(() -> {
+              Project p = new Project();
+              p.name = unique;
+              p.repositoryUrl = "https://example.invalid/" + unique + ".git";
+              p.ownerSubject = "jobs-lead";
+              p.privateRepository = false;
+              p.persist();
+              ProjectMember m = new ProjectMember();
+              m.projectId = p.id;
+              m.subject = "jobs-lead";
+              m.role = ProjectMember.TeamRole.LEAD;
+              m.createdAt = Instant.now();
+              m.persist();
+              return p.id;
+            });
+
+    Path repo = mirrors.path(projectId);
+    Files.createDirectories(repo);
+    try (Git git = Git.init().setDirectory(repo.toFile()).setInitialBranch("main").call()) {
+      Files.createDirectories(repo.resolve(".cisys/workflows"));
+      Files.writeString(
+          repo.resolve(Workflow.PATH),
+          """
+          name: jobs-art
+          container: alpine:3.23
+          jobs:
+            - job: Build
+              workspace: share
+              artifacts:
+                - name: Binaries
+                  path: out/*.bin
+              steps:
+                - name: Compile
+                  run: echo compile
+            - job: Test
+              needs: [Build]
+              artifacts:
+                - name: Results
+                  path: reports/result.txt
+              steps:
+                - name: Verify
+                  run: echo verify
+          """);
+      git.add().addFilepattern(".").call();
+      git.commit()
+          .setMessage("multi-job artifacts")
+          .setAuthor("Test", "test@example.com")
+          .setCommitter("Test", "test@example.com")
+          .call();
+    }
+
+    Path jarArchive = temp.resolve("j0-art.tar");
+    Files.write(
+        jarArchive, new ArtifactArchiveTest.Tar().file("./out/app.bin", "bin-data").bytes());
+    Path wsArchive = temp.resolve("j0-ws.tar");
+    Files.write(
+        wsArchive, new ArtifactArchiveTest.Tar().file("./build/gen.txt", "gen-data").bytes());
+    Path reportArchive = temp.resolve("j1-art.tar");
+    Files.write(
+        reportArchive,
+        new ArtifactArchiveTest.Tar().file("./reports/result.txt", "ok-data").bytes());
+
+    Path podmanScript = temp.resolve("podman");
+    Files.writeString(
+        podmanScript,
+        """
+        #!/bin/sh
+        case "$1" in
+          version) echo '5.4.0'; exit 0;;
+          info) echo 'cgroupfs'; exit 0;;
+          images)
+            for arg in "$@"; do if [ "$arg" = "-q" ]; then exit 0; fi; done
+            printf 'alpine\\t3.23\\t0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\\n'
+            ;;
+          image)
+            echo 'example/alpine@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
+            ;;
+          build)
+            file="" art="" ws="" ctx="" prev=""
+            for arg in "$@"; do
+              case "$prev" in -f) file="$arg";; esac
+              case "$arg" in
+                --volume=*:/run/cisys-artifacts:*) art="$(echo "${arg#--volume=}" | cut -d: -f1)";;
+                --volume=*:/run/cisys-workspace:*) ws="$(echo "${arg#--volume=}" | cut -d: -f1)";;
+              esac
+              ctx="$arg"
+              prev="$arg"
+            done
+            case "$file" in
+              *Dockerfile.job-0)
+                cp "%s" "$art/artifacts.tar"
+                cp "%s" "$ws/workspace.tar"
+                ;;
+              *Dockerfile.job-1)
+                test -f "$ctx/inputs-1/out/app.bin" || exit 91
+                test -f "$ctx/inputs-1/build/gen.txt" || exit 92
+                cp "%s" "$art/artifacts.tar"
+                ;;
+            esac
+            exit 0
+            ;;
+        esac
+        exit 0
+        """
+            .formatted(jarArchive, wsArchive, reportArchive));
+    Files.setPosixFilePermissions(podmanScript, PosixFilePermissions.fromString("rwx------"));
+
+    long buildId =
+        QuarkusTransaction.requiringNew()
+            .call(() -> {
+              if (AllowedImage.findById("alpine:3.23") == null) {
+                AllowedImage image = new AllowedImage();
+                image.name = "alpine:3.23";
+                image.persist();
+              }
+              Build b = new Build();
+              b.projectId = projectId;
+              b.repositoryUrl = "https://example.invalid/" + unique + ".git";
+              b.number = Build.nextNumber(projectId);
+              b.status = Build.Status.RUNNING;
+              b.trigger = Build.Trigger.POLL;
+              b.branch = "main";
+              b.requestedBy = "test";
+              b.requestedAt = Instant.now();
+              b.startedAt = Instant.now();
+              b.persist();
+              return b.id;
+            });
+
+    runner.runtime = podmanScript.toString();
+    runner.logMaxBytes = 1_000_000;
+    try {
+      Build build = QuarkusTransaction.requiringNew().call(() -> Build.findById(buildId));
+      runner.execute(build);
+    } finally {
+      runner.runtime = "podman";
+    }
+
+    Build completed = QuarkusTransaction.requiringNew().call(() -> Build.findById(buildId));
+    assertEquals(Build.Status.PASSED, completed.status, logs.readAll(buildId));
+
+    given()
+        .get("/api/project-pages/" + unique + "/builds/" + buildId + "/artifacts")
+        .then()
+        .statusCode(200)
+        .body("truncated", equalTo(false))
+        .body("files", hasSize(2))
+        .body("files[0].name", equalTo("Binaries"))
+        .body("files[0].path", equalTo("out/app.bin"))
+        .body("files[1].name", equalTo("Results"))
+        .body("files[1].path", equalTo("reports/result.txt"));
+  }
 }

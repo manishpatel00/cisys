@@ -51,6 +51,8 @@ The file must be a regular file, not a symbolic link and not under a linked dire
 | `jobs[].job` | yes | The job name, unique in the workflow. |
 | `jobs[].needs` | no | Names of jobs in this workflow that must finish before this job starts. |
 | `jobs[].timeout` | no | Maximum duration for this job, in minutes (1–1440), capped by the build timeout. |
+| `jobs[].workspace` | no | `isolated` (default) or `share`, to pass modified workspace files to jobs that depend on this one. |
+| `jobs[].artifacts` | no | Files to keep from this job (same shape as top-level `artifacts`), shared with dependent jobs and stored on the main node. |
 | `jobs[].environment` | no | Environment variables for this job's steps. |
 | `jobs[].steps` | yes | One or more steps, run in order. |
 | `steps[].name` | yes | The step name. |
@@ -88,6 +90,7 @@ jobs:
 * Every job in the workflow must have a unique `job` name.
 * Each entry in `needs` must name another job defined in `jobs`, with no duplicates, no self-dependencies and no dependency cycles.
 * Jobs run sequentially in dependency order (topological order): every job listed in `needs` runs before the job that depends on it, and ready jobs without remaining dependencies keep their order in the file.
+* A job can set `workspace: share` so regular files it creates or modifies under `/workspace` (excluding `.git`) are copied into downstream jobs that list it in `needs`. Any `artifacts` a job produces (from `jobs[].artifacts` or top-level `artifacts`) are also made available to dependent jobs and stored together on the main node; both features require Podman.
 
 The workflow is checked before anything runs. Unknown or duplicate keys, missing keys, wrong types, invalid `needs` references, dependency cycles and values out of range fail the build. The log names the problem and, where it can, the line. Names are at most 200 characters and the file at most 64 KiB.
 

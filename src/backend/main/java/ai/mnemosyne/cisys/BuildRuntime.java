@@ -50,7 +50,15 @@ final class BuildRuntime {
   private volatile String podmanVersion;
 
   BuildRuntime(String runtime, RuntimeCommand commands) {
-    this(runtime, commands, "podman".equals(runtime));
+    this(runtime, commands, isPodmanExecutable(runtime));
+  }
+
+  private static boolean isPodmanExecutable(String runtime) {
+    if (runtime == null || runtime.isBlank()) {
+      return false;
+    }
+    Path file = Path.of(runtime).getFileName();
+    return file != null && "podman".equals(file.toString());
   }
 
   /** A seam for tests that run a fake runtime executable as Podman. */

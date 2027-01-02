@@ -129,6 +129,18 @@ public record Workflow(
   /** The collect script, written by root so the steps cannot change it. */
   static final String COLLECT = "/etc/cisys-collect";
 
+  /** Where the build mounts the directory a sharing job writes its workspace delta archive to. */
+  static final String WORKSPACE_DIR = "/run/cisys-workspace";
+
+  /** The archive a sharing job writes in {@link #WORKSPACE_DIR}. */
+  static final String WORKSPACE_ARCHIVE = "workspace.tar";
+
+  /** Timestamp marker set in shared preparation to detect files modified by a job. */
+  static final String WORKSPACE_MARK = "/tmp/.cisys-workspace-mark";
+
+  /** The workspace save script, written by root so steps cannot change it. */
+  static final String WORKSPACE_SAVE = "/etc/cisys-workspace-save";
+
   /**
    * One entry of the workflow's {@code artifacts}: a file or directory under {@code /workspace},
    * with {@code *} allowed in the last segment.
@@ -162,9 +174,47 @@ public record Workflow(
     }
   }
 
-  /** Whether the workflow lists artifacts. */
+  /** Whether the workflow or any of its jobs lists artifacts. */
   public boolean hasArtifacts() {
-    return artifacts != null && !artifacts.isEmpty();
+    if (artifacts != null && !artifacts.isEmpty()) {
+      return true;
+    }
+    return jobs != null
+        && jobs.stream()
+            .anyMatch(j -> j != null && j.artifacts() != null && !j.artifacts().isEmpty());
+  }
+
+  /** Whether any job shares its workspace outputs with dependent jobs. */
+  public boolean hasSharedWorkspaces() {
+    return jobs != null && jobs.stream().anyMatch(j -> j != null && j.sharesWorkspace());
+  }
+
+  /** All artifacts declared at the workflow level and on individual jobs. */
+  public List<Artifact> allArtifacts() {
+    List<Artifact> all = new ArrayList<>();
+    if (artifacts != null) {
+      all.addAll(artifacts);
+    }
+    if (jobs != null) {
+      for (Job job : jobs) {
+        if (job != null && job.artifacts() != null) {
+          all.addAll(job.artifacts());
+        }
+      }
+    }
+    return List.copyOf(all);
+  }
+
+  /** Artifacts collected by a specific job (its own {@code artifacts} plus workflow-level ones). */
+  List<Artifact> effectiveArtifacts(Job job) {
+    List<Artifact> list = new ArrayList<>();
+    if (artifacts != null) {
+      list.addAll(artifacts);
+    }
+    if (job != null && job.artifacts() != null) {
+      list.addAll(job.artifacts());
+    }
+    return List.copyOf(list);
   }
 
   /**
@@ -192,27 +242,35 @@ public record Workflow(
 
   /**
    * {@code needs} names the jobs in this workflow that must run before this job; {@code timeout}
-   * sets an optional job timeout in minutes; {@code environment} applies to this job's steps, over
-   * the workflow's.
+   * sets an optional job timeout in minutes; {@code workspace} ({@code isolated} or {@code share})
+   * controls workspace sharing with dependent jobs; {@code artifacts} declares per-job outputs;
+   * {@code environment} applies to this job's steps, over the workflow's.
    */
   public record Job(
       String job,
       List<String> needs,
       Integer timeout,
+      String workspace,
+      List<Artifact> artifacts,
       List<Variable> environment,
       List<Step> steps) {
     /** The constructor the workflow is read with. */
     @JsonCreator
     public Job {}
 
-    /** A job without {@code needs} or {@code timeout}. */
+    /** A job without {@code needs}, {@code timeout}, {@code workspace}, or {@code artifacts}. */
     public Job(String job, List<Variable> environment, List<Step> steps) {
-      this(job, null, null, environment, steps);
+      this(job, null, null, null, null, environment, steps);
     }
 
-    /** A job without {@code timeout}. */
+    /** A job without {@code timeout}, {@code workspace}, or {@code artifacts}. */
     public Job(String job, List<String> needs, List<Variable> environment, List<Step> steps) {
-      this(job, needs, null, environment, steps);
+      this(job, needs, null, null, null, environment, steps);
+    }
+
+    /** Whether this job exports its modified workspace files for dependent jobs. */
+    public boolean sharesWorkspace() {
+      return "share".equals(workspace);
     }
   }
 
@@ -313,7 +371,7 @@ public record Workflow(
       throw new InvalidWorkflowException("container is not a valid image reference");
     }
     validateReports(reports);
-    validateArtifacts(artifacts);
+    validateArtifacts(artifacts, "artifacts");
     if (jobs == null || jobs.isEmpty()) {
       throw new InvalidWorkflowException("At least one job is required");
     }
@@ -325,6 +383,12 @@ public record Workflow(
         throw new InvalidWorkflowException(
             where + ".timeout must be between 1 and " + MAX_TIMEOUT_MINUTES + " minutes");
       }
+      if (job.workspace() != null
+          && !"isolated".equals(job.workspace())
+          && !"share".equals(job.workspace())) {
+        throw new InvalidWorkflowException(where + ".workspace must be 'isolated' or 'share'");
+      }
+      validateArtifacts(job.artifacts(), where + ".artifacts");
       validateEnvironment(job.environment(), where + ".environment");
       if (job.steps() == null || job.steps().isEmpty()) {
         throw new InvalidWorkflowException(where + " needs at least one step");
@@ -547,12 +611,12 @@ public record Workflow(
     }
   }
 
-  private static void validateArtifacts(List<Artifact> artifacts) {
+  private static void validateArtifacts(List<Artifact> artifacts, String where) {
     if (artifacts == null) {
       return;
     }
     if (artifacts.isEmpty()) {
-      throw new InvalidWorkflowException("artifacts needs at least one entry");
+      throw new InvalidWorkflowException(where + " needs at least one entry");
     }
     if (artifacts.size() > MAX_ARTIFACTS) {
       throw new InvalidWorkflowException("At most " + MAX_ARTIFACTS + " artifacts are allowed");
@@ -560,7 +624,7 @@ public record Workflow(
     Set<String> names = new HashSet<>();
     for (int i = 0; i < artifacts.size(); i++) {
       Artifact a = artifacts.get(i);
-      String at = "artifacts[" + i + "]";
+      String at = where + "[" + i + "]";
       if (a == null) {
         throw new InvalidWorkflowException(at + " is empty");
       }
@@ -867,18 +931,65 @@ public record Workflow(
       String cacheName,
       Set<String> secrets,
       boolean saveCache) {
+    return jobContainerfile(
+        preparedImage,
+        0,
+        job,
+        network,
+        waitSeconds,
+        perRunNetworkFlags,
+        cacheName,
+        secrets,
+        saveCache,
+        null);
+  }
+
+  /**
+   * Builds the isolated Containerfile for job {@code jobIndex} {@code FROM preparedImage}, copying
+   * optional upstream inputs from {@code inputsDir}, running that job's steps, collecting any
+   * configured artifacts, and exporting shared workspace outputs when {@code
+   * job.sharesWorkspace()}.
+   */
+  String jobContainerfile(
+      String preparedImage,
+      int jobIndex,
+      Job job,
+      boolean network,
+      int waitSeconds,
+      boolean perRunNetworkFlags,
+      String cacheName,
+      Set<String> secrets,
+      boolean saveCache,
+      String inputsDir) {
     String cache = cacheName == null ? null : cacheDir(cacheName);
     if (!secrets.isEmpty() && !perRunNetworkFlags) {
       throw new IllegalArgumentException("Secrets need per-RUN mounts");
     }
     StringBuilder f = new StringBuilder();
     f.append("FROM ").append(preparedImage).append('\n');
+    if (inputsDir != null) {
+      f.append("COPY --chown=")
+          .append(BUILD_USER)
+          .append(' ')
+          .append(inputsDir)
+          .append(" /workspace\n");
+    }
+    List<Artifact> jobArtifacts = effectiveArtifacts(job);
+    String collectScriptPath =
+        jobArtifacts.isEmpty()
+            ? null
+            : (job.artifacts() == null || job.artifacts().isEmpty()
+                ? COLLECT
+                : collectPath(jobIndex));
+    String collectCall = collectScriptPath == null ? null : "sh " + collectScriptPath;
     appendJobRuns(
         f,
         perRunNetworkFlags,
         network,
         secretMounts(secrets),
-        jobRuns(job, waitSeconds, hasArtifacts()),
+        jobRuns(job, waitSeconds, collectCall),
+        collectCall,
+        job.sharesWorkspace(),
         saveCache ? cache : null);
     checkSize(f);
     return f.toString();
@@ -903,12 +1014,15 @@ public record Workflow(
     f.append("FROM ").append(baseId).append('\n');
     f.append("USER 0\n");
     appendPreparation(f, perRunNetworkFlags, installToolsAndDependencies, network, cache);
+    String collectCall = hasArtifacts() ? COLLECT_CALL : null;
     appendJobRuns(
         f,
         perRunNetworkFlags,
         network,
         secretMounts(secrets),
         runs(waitSeconds, hasArtifacts()),
+        collectCall,
+        false,
         cache);
     checkSize(f);
     return f.toString();
@@ -958,20 +1072,35 @@ public record Workflow(
           "environment",
           exports());
     }
-    if (hasArtifacts()) {
-      String collect = collectScript();
-      String lock = " && chown 0:0 " + COLLECT + " && chmod 555 " + COLLECT;
-      if (readable) {
-        String end = delimiter("COLLECT", collect);
-        run(
-            f,
-            true,
-            flags,
-            "cat > " + COLLECT + " <<'" + end + "'\n" + collect + end + "\n" + lock.substring(4),
-            "artifacts");
-      } else {
-        run(f, false, flags, "printf '%s' \"$1\" > " + COLLECT + lock, "artifacts", collect);
+    if (artifacts != null && !artifacts.isEmpty()) {
+      writeRootScript(
+          f, readable, flags, COLLECT, collectScript(artifacts), "COLLECT", "artifacts");
+    }
+    if (jobs != null) {
+      List<Job> ordered = orderedJobs();
+      for (int j = 0; j < ordered.size(); j++) {
+        Job job = ordered.get(j);
+        if (job.artifacts() != null && !job.artifacts().isEmpty()) {
+          writeRootScript(
+              f,
+              readable,
+              flags,
+              collectPath(j),
+              collectScript(effectiveArtifacts(job)),
+              "COLLECT",
+              "artifacts-job-" + j);
+        }
       }
+    }
+    if (hasSharedWorkspaces()) {
+      writeRootScript(
+          f,
+          readable,
+          flags,
+          WORKSPACE_SAVE,
+          workspaceSaveScript(),
+          "WORKSPACE_SAVE",
+          "workspace-save");
     }
     run(
         f,
@@ -1011,6 +1140,35 @@ public record Workflow(
           .append(cache)
           .append('\n');
     }
+    if (hasSharedWorkspaces()) {
+      run(f, readable, flags, "touch " + WORKSPACE_MARK, "workspace-mark");
+    }
+  }
+
+  private static String collectPath(int jobIndex) {
+    return COLLECT + "-job-" + jobIndex;
+  }
+
+  private static void writeRootScript(
+      StringBuilder f,
+      boolean readable,
+      String flags,
+      String path,
+      String content,
+      String marker,
+      String label) {
+    String lock = " && chown 0:0 " + path + " && chmod 555 " + path;
+    if (readable) {
+      String end = delimiter(marker, content);
+      run(
+          f,
+          true,
+          flags,
+          "cat > " + path + " <<'" + end + "'\n" + content + end + "\n" + lock.substring(4),
+          label);
+    } else {
+      run(f, false, flags, "printf '%s' \"$1\" > " + path + lock, label, content);
+    }
   }
 
   private static String secretMounts(Set<String> secrets) {
@@ -1036,6 +1194,8 @@ public record Workflow(
       boolean network,
       String mounts,
       List<String> runs,
+      String collectCall,
+      boolean saveWorkspace,
       String cache) {
     String flags = readable ? "--network=none " : "";
     for (int i = 0; i < runs.size(); i++) {
@@ -1049,7 +1209,10 @@ public record Workflow(
               + (network ? PROXY : "")
               + runs.get(i)
               + (i == runs.size() - 1
-                  ? (hasArtifacts() ? COLLECT_CALL + "\n" : "") + saveCache(cache) + CLEAN_UP
+                  ? (collectCall != null ? collectCall + "\n" : "")
+                      + (saveWorkspace ? WORKSPACE_SAVE_CALL + "\n" : "")
+                      + saveCache(cache)
+                      + CLEAN_UP
                   : ""),
           "step");
     }
@@ -1143,9 +1306,12 @@ public record Workflow(
   private static final String INSTALL_TOOLS = installTools(TOOLS);
   private static final String INSTALL_NETWORK_TOOLS = installTools(NETWORK_TOOLS);
 
-  /** The tools this workflow needs: with network {@code socat}, with artifacts {@code tar}. */
+  /**
+   * The tools this workflow needs: with network {@code socat}, with artifacts or shared workspaces
+   * {@code tar}.
+   */
   private String installTools(boolean network) {
-    if (!hasArtifacts()) {
+    if (!hasArtifacts() && !hasSharedWorkspaces()) {
       return network ? INSTALL_NETWORK_TOOLS : INSTALL_TOOLS;
     }
     List<String> tools = new java.util.ArrayList<>(network ? NETWORK_TOOLS : TOOLS);
@@ -1268,19 +1434,28 @@ public record Workflow(
   /** Runs the collect script; it always exits 0, so the caller's exit code is kept. */
   static final String COLLECT_CALL = "sh " + COLLECT;
 
+  /** Runs the workspace save script; it always exits 0. */
+  static final String WORKSPACE_SAVE_CALL = "sh " + WORKSPACE_SAVE;
+
   /**
    * The collect script: writes the listed paths that exist to {@link #ARTIFACT_ARCHIVE} with {@code
    * tar}, which stores symbolic links as links instead of following them. Paths get a {@code ./}
    * prefix so an expansion cannot start with {@code -}.
    */
   String collectScript() {
+    return collectScript(artifacts);
+  }
+
+  static String collectScript(List<Artifact> listed) {
     StringBuilder s = new StringBuilder();
     s.append("cd /workspace || exit 0\n");
     s.append("echo '==> Collecting artifacts'\n");
     s.append("set --\n");
     s.append("for p in");
-    for (Artifact a : artifacts) {
-      s.append(" ./").append(a.path());
+    if (listed != null) {
+      for (Artifact a : listed) {
+        s.append(" ./").append(a.path());
+      }
     }
     s.append("; do\n");
     s.append("  if [ -e \"$p\" ] || [ -L \"$p\" ]; then set -- \"$@\" \"$p\";");
@@ -1297,6 +1472,28 @@ public record Workflow(
     return s.toString();
   }
 
+  /** Archives regular files created or modified in {@code /workspace} since preparation. */
+  static String workspaceSaveScript() {
+    return "cd /workspace || exit 0\n"
+        + "echo '==> Saving shared workspace'\n"
+        + "find . -mindepth 1 -newer "
+        + WORKSPACE_MARK
+        + " \\( -type f -o -type l \\) ! -path './.git' ! -path './.git/*' > "
+        + "/tmp/.cisys-workspace-files 2>/dev/null\n"
+        + "[ -s /tmp/.cisys-workspace-files ] || exit 0\n"
+        + "rm -f "
+        + WORKSPACE_DIR
+        + '/'
+        + WORKSPACE_ARCHIVE
+        + '\n'
+        + "tar -cf "
+        + WORKSPACE_DIR
+        + '/'
+        + WORKSPACE_ARCHIVE
+        + " -T /tmp/.cisys-workspace-files 2>/dev/null || echo '==> Could not save workspace'\n"
+        + "exit 0\n";
+  }
+
   /** The scripts of the Containerfile's step {@code RUN}s. */
   List<String> runs(int waitSeconds) {
     return runs(waitSeconds, false);
@@ -1304,15 +1501,16 @@ public record Workflow(
 
   /** The scripts of the Containerfile's step {@code RUN}s, in dependency order. */
   List<String> runs(int waitSeconds, boolean collect) {
+    String collectCall = collect ? COLLECT_CALL : null;
     List<String> runs = new java.util.ArrayList<>();
     for (Job job : orderedJobs()) {
-      runs.addAll(jobRuns(job, waitSeconds, collect));
+      runs.addAll(jobRuns(job, waitSeconds, collectCall));
     }
     return runs;
   }
 
-  private static List<String> jobRuns(Job job, int waitSeconds, boolean collect) {
-    String onFailure = collect ? COLLECT_CALL + "; " : "";
+  private static List<String> jobRuns(Job job, int waitSeconds, String collectCall) {
+    String onFailure = collectCall != null ? collectCall + "; " : "";
     List<String> runs = new java.util.ArrayList<>();
     String header = "echo " + quote("==> Job: " + job.job()) + "\n";
     // Each RUN of the job sets the job's variables again, as a RUN starts a new shell.
